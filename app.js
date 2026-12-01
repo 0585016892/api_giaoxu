@@ -60,6 +60,8 @@ const classPromotionRoutes = require("./routes/classPromotionRoutes");
 const authFogotRoutes = require("./routes/authFogotRoutes");
 const catechismJourneyRoutes = require("./routes/catechismJourneyRoutes");
 const catechismProgramRoutes = require("./routes/catechismProgramRoutes");
+const luckyRoutes = require("./routes/lucky.routes");
+
 // ===============================
 // APP
 // ===============================
@@ -150,6 +152,8 @@ app.use("/api/academic-years", classPromotionRoutes);
 app.use("/api/forgot-password", authFogotRoutes);
 app.use("/api/catechism-programs", catechismProgramRoutes);
 app.use("/api/catechism-journey", catechismJourneyRoutes);
+app.use("/api/lucky", luckyRoutes);
+
 // ===============================
 // CORS MANAGEMENT
 // ===============================

@@ -37,6 +37,9 @@ function isActive(value) {
   return Number(value) === 1;
 }
 
+/**
+ * Lấy tài khoản đang hoạt động.
+ */
 async function getAccount(connection, userId) {
   const [rows] = await connection.query(
     `
@@ -61,22 +64,11 @@ async function getAccount(connection, userId) {
 }
 
 /**
- * Lấy chiến dịch đang hoạt động.
- * church_id IS NULL: chiến dịch toàn hệ thống.
- * church_id có giá trị: chiến dịch riêng giáo xứ.
- */
-/**
- * Lấy chiến dịch Lộc Xuân đang hoạt động trên toàn hệ thống.
- *
- * Lộc Xuân là chương trình chung:
- * - Không phân biệt giáo xứ.
- * - Không lọc church_id.
- * - Chỉ lấy chiến dịch đang hoạt động và trong thời gian hiệu lực.
- *
- * Giữ tham số churchId để tương thích với những nơi đang gọi hàm cũ.
+ * Lấy chiến dịch Lộc Xuân toàn hệ thống.
+ * Không lọc church_id.
  */
 async function getCampaign(connection, churchId = null, lock = false) {
-  // Tương thích cả cách gọi getCampaign(connection, true).
+  // Tương thích cách gọi getCampaign(connection, true).
   if (typeof churchId === "boolean") {
     lock = churchId;
   }
@@ -97,6 +89,9 @@ async function getCampaign(connection, churchId = null, lock = false) {
   return rows[0] || null;
 }
 
+/**
+ * Tính tuổi tài khoản theo tháng.
+ */
 async function getAccountAgeMonths(connection, createdAt) {
   const [rows] = await connection.query(
     `
@@ -112,37 +107,88 @@ async function getAccountAgeMonths(connection, createdAt) {
   return Math.max(0, Number(rows[0]?.account_age_months || 0));
 }
 
+/**
+ * Lấy phần thưởng của người dùng.
+ *
+ * Quan trọng:
+ * - Chỉ truy vấn theo campaign_id và user_id.
+ * - Chỉ lấy mã thẻ thuộc inventory_id của phần thưởng.
+ * - Giải mã mã thẻ tại Backend.
+ * - Không trả ciphertext ra Frontend.
+ */
 async function getRewardByUser(connection, campaignId, userId) {
   const [rows] = await connection.query(
     `
       SELECT
-        id,
-        campaign_id,
-        prize_id,
-        prize_type,
-        prize_name,
-        prize_value,
-        bible_reference,
-        bible_content,
-        status,
-        opened_at
-      FROM lucky_user_rewards
-      WHERE campaign_id = ?
-        AND user_id = ?
+        r.id,
+        r.campaign_id,
+        r.user_id,
+        r.prize_id,
+        r.prize_type,
+        r.prize_name,
+        r.prize_value,
+        r.bible_reference,
+        r.bible_content,
+        r.inventory_id,
+        r.status,
+        r.opened_at,
+
+        i.serial_number,
+        i.card_code_encrypted
+
+      FROM lucky_user_rewards r
+
+      LEFT JOIN lucky_prize_inventory i
+        ON i.id = r.inventory_id
+        AND i.reserved_reward_id = r.id
+        AND i.prize_id = r.prize_id
+
+      WHERE r.campaign_id = ?
+        AND r.user_id = ?
+
       LIMIT 1
     `,
     [campaignId, userId],
   );
 
-  return rows[0] || null;
+  if (!rows.length) {
+    return null;
+  }
+
+  const row = rows[0];
+
+  let cardCode = null;
+  let cardSerial = null;
+
+  if (row.prize_type === "scratch") {
+    if (row.card_code_encrypted) {
+      cardCode = decrypt(row.card_code_encrypted);
+    }
+
+    cardSerial = row.serial_number || null;
+  }
+
+  return {
+    id: Number(row.id),
+    campaign_id: Number(row.campaign_id),
+    prize_id: Number(row.prize_id),
+    prize_type: row.prize_type,
+    prize_name: row.prize_name,
+    prize_value: toNumber(row.prize_value),
+    bible_reference: row.bible_reference,
+    bible_content: row.bible_content,
+    inventory_id: row.inventory_id ? Number(row.inventory_id) : null,
+    status: row.status,
+    opened_at: row.opened_at,
+
+    // Mã thẻ chỉ được trả về trong trạng thái của chính tài khoản.
+    card_code: cardCode,
+    card_serial: cardSerial,
+  };
 }
 
 /**
- * Trạng thái nhận lộc của tài khoản.
- */
-/**
- * Kiểm tra trạng thái nhận Lộc Xuân của tài khoản.
- * Áp dụng chung cho tất cả giáo xứ.
+ * Kiểm tra trạng thái nhận Lộc Xuân.
  */
 async function getUserStatus(userId, churchId = null) {
   const connection = await db.getConnection();
@@ -183,7 +229,7 @@ async function getUserStatus(userId, churchId = null) {
 
     return {
       campaign: {
-        id: campaign.id,
+        id: Number(campaign.id),
         name: campaign.name,
         slug: campaign.slug,
         description: campaign.description,
@@ -194,9 +240,12 @@ async function getUserStatus(userId, churchId = null) {
       },
       eligible: accountAgeMonths >= minAge && !claimed,
       claimed,
+      already_claimed: claimed,
+      has_claimed: claimed,
       account_age_months: accountAgeMonths,
       remaining_months: Math.max(0, minAge - accountAgeMonths),
       reward,
+      user_reward: reward,
       reason: claimed
         ? "ALREADY_CLAIMED"
         : accountAgeMonths < minAge
@@ -210,8 +259,6 @@ async function getUserStatus(userId, churchId = null) {
 
 /**
  * Chọn phần quà theo trọng số probability.
- * Chỉ chọn phần quà còn số lượng.
- * Với thẻ cào, phải còn thẻ trong kho.
  */
 function chooseWeightedPrize(prizes) {
   const available = prizes.filter((item) => {
@@ -256,15 +303,13 @@ function chooseWeightedPrize(prizes) {
 /**
  * Nhận Lộc Xuân.
  *
- * Toàn bộ quá trình nằm trong transaction:
- * - Khóa chiến dịch.
- * - Kiểm tra tài khoản.
- * - Kiểm tra điều kiện tuổi tài khoản.
- * - Kiểm tra đã nhận lộc chưa.
- * - Kiểm tra giới hạn người tham gia.
- * - Khóa phần quà và kho thẻ.
- * - Tạo phần thưởng.
- * - Cập nhật kho và số lượng đã trao.
+ * Với thẻ cào:
+ * 1. Chọn một thẻ available.
+ * 2. Tạo lucky_user_rewards.
+ * 3. Gắn inventory_id.
+ * 4. Đánh dấu thẻ used và gắn reserved_reward_id.
+ * 5. Giải mã mã thẻ.
+ * 6. Trả mã thẻ bên trong reward.
  */
 async function claimReward(userId, churchId = null) {
   const connection = await db.getConnection();
@@ -272,9 +317,8 @@ async function claimReward(userId, churchId = null) {
   try {
     await connection.beginTransaction();
 
-    // Khóa chiến dịch để tránh vượt giới hạn người tham gia
-    // khi nhiều tài khoản nhận lộc cùng lúc.
     const campaign = await getCampaign(connection, null, true);
+
     if (!campaign) {
       throw new Error("NO_ACTIVE_CAMPAIGN");
     }
@@ -294,15 +338,13 @@ async function claimReward(userId, churchId = null) {
       throw new Error("ACCOUNT_TOO_NEW");
     }
 
-    // Unique key (campaign_id, user_id) trong database
-    // vẫn là lớp bảo vệ cuối cùng chống nhận lộc hai lần.
     const existing = await getRewardByUser(connection, campaign.id, userId);
 
     if (existing) {
       throw new Error("ALREADY_CLAIMED");
     }
 
-    // Kiểm tra số người đã tham gia.
+    // Kiểm tra giới hạn người tham gia.
     if (
       campaign.max_participants !== null &&
       campaign.max_participants !== undefined
@@ -323,8 +365,7 @@ async function claimReward(userId, churchId = null) {
       }
     }
 
-    // Khóa danh sách phần quà để tránh hai giao dịch
-    // cùng lấy một số lượng còn lại.
+    // Lấy các phần quà còn khả dụng.
     const [prizes] = await connection.query(
       `
         SELECT p.*
@@ -361,11 +402,15 @@ async function claimReward(userId, churchId = null) {
     let cardCode = null;
     let cardSerial = null;
 
-    // Với phần quà thẻ cào, lấy đúng một thẻ trong kho.
+    // Với phần thưởng thẻ cào, khóa và lấy một thẻ trong kho.
     if (prize.prize_type === "scratch") {
       const [inventoryRows] = await connection.query(
         `
-          SELECT *
+          SELECT
+            id,
+            prize_id,
+            serial_number,
+            card_code_encrypted
           FROM lucky_prize_inventory
           WHERE prize_id = ?
             AND status = 'available'
@@ -382,12 +427,15 @@ async function claimReward(userId, churchId = null) {
 
       const inventory = inventoryRows[0];
 
-      inventoryId = inventory.id;
+      inventoryId = Number(inventory.id);
+      cardSerial = inventory.serial_number || null;
+
+      // Giải mã mã thẻ tại Backend.
       cardCode = decrypt(inventory.card_code_encrypted);
 
-      // Schema hiện tại chỉ có serial_number dạng thường,
-      // không có card_serial_encrypted.
-      cardSerial = inventory.serial_number || null;
+      if (typeof cardCode !== "string" || !cardCode.trim()) {
+        throw new Error("CARD_DECRYPT_FAILED");
+      }
     }
 
     const prizeValue =
@@ -396,7 +444,7 @@ async function claimReward(userId, churchId = null) {
     const rewardStatus =
       prize.prize_type === "money" ? "pending_transfer" : "received";
 
-    // Tạo phần thưởng theo đúng cột trong lucky_user_rewards.
+    // Tạo phần thưởng.
     const [insertResult] = await connection.query(
       `
         INSERT INTO lucky_user_rewards (
@@ -427,9 +475,9 @@ async function claimReward(userId, churchId = null) {
       ],
     );
 
-    const rewardId = insertResult.insertId;
+    const rewardId = Number(insertResult.insertId);
 
-    // Đánh dấu thẻ đã sử dụng và liên kết với phần thưởng.
+    // Gắn thẻ vào phần thưởng và đánh dấu đã sử dụng.
     if (inventoryId) {
       const [inventoryUpdate] = await connection.query(
         `
@@ -439,9 +487,10 @@ async function claimReward(userId, churchId = null) {
             reserved_reward_id = ?,
             used_at = NOW()
           WHERE id = ?
+            AND prize_id = ?
             AND status = 'available'
         `,
-        [rewardId, inventoryId],
+        [rewardId, inventoryId, prize.id],
       );
 
       if (!inventoryUpdate.affectedRows) {
@@ -449,11 +498,11 @@ async function claimReward(userId, churchId = null) {
       }
     }
 
-    // Cập nhật số phần quà đã trao.
+    // Cập nhật số lượng phần quà đã trao.
     await connection.query(
       `
         UPDATE lucky_prizes
-        SET awarded_count = awarded_count + 1
+        SET awarded_count = COALESCE(awarded_count, 0) + 1
         WHERE id = ?
       `,
       [prize.id],
@@ -461,23 +510,33 @@ async function claimReward(userId, churchId = null) {
 
     await connection.commit();
 
-    return {
-      reward: {
-        id: rewardId,
-        campaign_id: campaign.id,
-        prize_id: prize.id,
-        prize_name: prize.name,
-        prize_type: prize.prize_type,
-        prize_value: prizeValue,
-        bible_content:
-          prize.prize_type === "bible" ? prize.bible_content : null,
-        bible_reference:
-          prize.prize_type === "bible" ? prize.bible_reference : null,
-        status: rewardStatus,
-        opened_at: new Date(),
-      },
+    // QUAN TRỌNG:
+    // card_code và card_serial nằm trực tiếp bên trong reward.
+    // Frontend normalizeReward() có thể đọc được ngay.
+    const reward = {
+      id: rewardId,
+      campaign_id: Number(campaign.id),
+      prize_id: Number(prize.id),
+      prize_name: prize.name,
+      prize_type: prize.prize_type,
+      prize_value: prizeValue,
+      bible_content: prize.prize_type === "bible" ? prize.bible_content : null,
+      bible_reference:
+        prize.prize_type === "bible" ? prize.bible_reference : null,
+      inventory_id: inventoryId,
+      status: rewardStatus,
+      opened_at: new Date(),
 
-      // Chỉ trả mã thẻ cho đúng tài khoản vừa nhận thưởng.
+      card_code: prize.prize_type === "scratch" ? cardCode : null,
+
+      card_serial: prize.prize_type === "scratch" ? cardSerial : null,
+    };
+
+    return {
+      reward,
+
+      // Giữ scratch để tương thích Frontend cũ.
+      // Frontend mới nên đọc trực tiếp reward.card_code.
       scratch:
         prize.prize_type === "scratch"
           ? {
@@ -591,8 +650,8 @@ async function submitTransfer(userId, rewardId, payload) {
     await connection.commit();
 
     return {
-      id: result.insertId,
-      reward_id: rewardId,
+      id: Number(result.insertId),
+      reward_id: Number(rewardId),
       status: "pending",
       amount: toNumber(reward.prize_value),
     };

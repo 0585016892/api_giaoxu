@@ -36,6 +36,10 @@ const sendError = (res, error) => {
       409,
       "Không thể chuyển yêu cầu sang trạng thái này",
     ],
+    CARD_DECRYPT_FAILED: [
+      500,
+      "Không thể giải mã mã thẻ cào. Vui lòng liên hệ quản trị viên.",
+    ],
     INVALID_INVENTORY_DATA: [400, "Thông tin serial thẻ cào không hợp lệ"],
   };
 

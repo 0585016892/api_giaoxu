@@ -138,47 +138,46 @@ const normalizeCampaignStatus = (isActive) => {
 
 exports.getPublicCampaign = async (req, res) => {
   try {
-    // Lộc Xuân là chương trình chung toàn hệ thống.
-    // Không lọc theo church_id.
+    // =====================================================
+    // 1. LẤY CHIẾN DỊCH LỘC XUÂN ĐANG DIỄN RA
+    // Chiến dịch áp dụng toàn hệ thống, không lọc church_id.
+    // =====================================================
     const [campaigns] = await db.query(`
       SELECT
         c.id,
         c.name,
         c.slug,
         c.description,
-
         c.min_account_months,
         c.start_at,
         c.end_at,
-
         c.max_participants,
-        c.max_budget,
-
+        c.budget_limit,
         c.show_popup,
         c.show_banner,
-
         c.is_active,
         c.created_at
-
       FROM lucky_campaigns c
-
       WHERE c.is_active = 1
         AND NOW() BETWEEN c.start_at AND c.end_at
-
       ORDER BY c.created_at DESC, c.id DESC
       LIMIT 1
     `);
 
+    // Không có chiến dịch đang diễn ra.
     if (!campaigns.length) {
       return res.json({
         success: true,
+        message: "Hiện chưa có chương trình Lộc Xuân",
         data: null,
       });
     }
 
     const campaign = campaigns[0];
 
-    // Lấy danh sách giải thưởng đang hoạt động.
+    // =====================================================
+    // 2. LẤY DANH SÁCH GIẢI THƯỞNG ĐANG HOẠT ĐỘNG
+    // =====================================================
     const [prizes] = await db.query(
       `
         SELECT
@@ -191,68 +190,84 @@ exports.getPublicCampaign = async (req, res) => {
           bible_content,
           image_url,
           sort_order
-
         FROM lucky_prizes
-
         WHERE campaign_id = ?
           AND is_active = 1
-
         ORDER BY sort_order ASC, id ASC
       `,
       [campaign.id],
     );
 
+    // =====================================================
+    // 3. CHUẨN HÓA DỮ LIỆU CHIẾN DỊCH
+    // =====================================================
+    const campaignData = {
+      id: Number(campaign.id),
+      name: campaign.name,
+      slug: campaign.slug,
+      description: campaign.description,
+
+      min_account_months: Number(campaign.min_account_months || 0),
+
+      // Tương thích Frontend phiên bản cũ.
+      min_account_age_months: Number(campaign.min_account_months || 0),
+
+      start_at: campaign.start_at,
+      end_at: campaign.end_at,
+
+      max_participants:
+        campaign.max_participants === null
+          ? null
+          : Number(campaign.max_participants),
+
+      // Database sử dụng budget_limit.
+      // Giữ thêm max_budget để tương thích Frontend.
+      budget_limit:
+        campaign.budget_limit === null ? null : Number(campaign.budget_limit),
+
+      max_budget:
+        campaign.budget_limit === null ? null : Number(campaign.budget_limit),
+
+      // Cấu hình hiển thị Popup và Banner.
+      show_popup: Boolean(campaign.show_popup),
+      show_banner: Boolean(campaign.show_banner),
+
+      is_active: Boolean(campaign.is_active),
+
+      created_at: campaign.created_at,
+
+      // =================================================
+      // 4. DANH SÁCH GIẢI THƯỞNG
+      // =================================================
+      prizes: prizes.map((item) => ({
+        id: Number(item.id),
+
+        name: item.name,
+
+        type: item.prize_type,
+        prize_type: item.prize_type,
+
+        description: item.description,
+
+        value_amount: Number(item.value_amount || 0),
+
+        bible_reference: item.bible_reference,
+
+        bible_content: item.prize_type === "bible" ? item.bible_content : null,
+
+        image_url: item.image_url,
+
+        sort_order: Number(item.sort_order || 0),
+      })),
+    };
+
+    // =====================================================
+    // 5. TRẢ KẾT QUẢ
+    // =====================================================
     return res.json({
       success: true,
-      data: {
-        id: campaign.id,
-        name: campaign.name,
-        slug: campaign.slug,
-        description: campaign.description,
-
-        min_account_months: Number(campaign.min_account_months || 0),
-
-        // Tương thích tên trường cũ trên Frontend.
-        min_account_age_months: Number(campaign.min_account_months || 0),
-
-        start_at: campaign.start_at,
-        end_at: campaign.end_at,
-
-        max_participants:
-          campaign.max_participants === null
-            ? null
-            : Number(campaign.max_participants),
-
-        max_budget:
-          campaign.max_budget === null ? null : Number(campaign.max_budget),
-
-        // Cấu hình hiển thị.
-        show_popup: Boolean(campaign.show_popup),
-        show_banner: Boolean(campaign.show_banner),
-
-        is_active: Boolean(campaign.is_active),
-
-        prizes: prizes.map((item) => ({
-          id: item.id,
-          name: item.name,
-
-          type: item.prize_type,
-          prize_type: item.prize_type,
-
-          description: item.description,
-
-          value_amount: Number(item.value_amount || 0),
-
-          bible_reference: item.bible_reference,
-
-          bible_content:
-            item.prize_type === "bible" ? item.bible_content : null,
-
-          image_url: item.image_url,
-
-          sort_order: Number(item.sort_order || 0),
-        })),
-      },
+      message: "Lấy chương trình Lộc Xuân thành công",
+      data: campaignData,
     });
   } catch (error) {
     console.error("[LUCKY] getPublicCampaign error:", error);

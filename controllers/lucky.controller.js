@@ -146,15 +146,26 @@ exports.getPublicCampaign = async (req, res) => {
         c.name,
         c.slug,
         c.description,
+
         c.min_account_months,
         c.start_at,
         c.end_at,
+
         c.max_participants,
-        c.is_active
+        c.max_budget,
+
+        c.show_popup,
+        c.show_banner,
+
+        c.is_active,
+        c.created_at
+
       FROM lucky_campaigns c
+
       WHERE c.is_active = 1
         AND NOW() BETWEEN c.start_at AND c.end_at
-      ORDER BY c.created_at DESC
+
+      ORDER BY c.created_at DESC, c.id DESC
       LIMIT 1
     `);
 
@@ -167,6 +178,7 @@ exports.getPublicCampaign = async (req, res) => {
 
     const campaign = campaigns[0];
 
+    // Lấy danh sách giải thưởng đang hoạt động.
     const [prizes] = await db.query(
       `
         SELECT
@@ -176,10 +188,15 @@ exports.getPublicCampaign = async (req, res) => {
           description,
           value_amount,
           bible_reference,
-          bible_content
+          bible_content,
+          image_url,
+          sort_order
+
         FROM lucky_prizes
+
         WHERE campaign_id = ?
           AND is_active = 1
+
         ORDER BY sort_order ASC, id ASC
       `,
       [campaign.id],
@@ -188,29 +205,61 @@ exports.getPublicCampaign = async (req, res) => {
     return res.json({
       success: true,
       data: {
-        ...campaign,
-        min_account_age_months: campaign.min_account_months,
+        id: campaign.id,
+        name: campaign.name,
+        slug: campaign.slug,
+        description: campaign.description,
+
+        min_account_months: Number(campaign.min_account_months || 0),
+
+        // Tương thích tên trường cũ trên Frontend.
+        min_account_age_months: Number(campaign.min_account_months || 0),
+
+        start_at: campaign.start_at,
+        end_at: campaign.end_at,
+
+        max_participants:
+          campaign.max_participants === null
+            ? null
+            : Number(campaign.max_participants),
+
+        max_budget:
+          campaign.max_budget === null ? null : Number(campaign.max_budget),
+
+        // Cấu hình hiển thị.
+        show_popup: Boolean(campaign.show_popup),
+        show_banner: Boolean(campaign.show_banner),
+
+        is_active: Boolean(campaign.is_active),
+
         prizes: prizes.map((item) => ({
           id: item.id,
           name: item.name,
+
           type: item.prize_type,
           prize_type: item.prize_type,
+
           description: item.description,
+
           value_amount: Number(item.value_amount || 0),
+
           bible_reference: item.bible_reference,
+
           bible_content:
             item.prize_type === "bible" ? item.bible_content : null,
+
+          image_url: item.image_url,
+
+          sort_order: Number(item.sort_order || 0),
         })),
       },
     });
   } catch (error) {
+    console.error("[LUCKY] getPublicCampaign error:", error);
+
     return sendError(res, error);
   }
 };
-
-// ==========================================
-// USER: TRẠNG THÁI NHẬN LỘC
-// ==========================================
 
 exports.getMyStatus = async (req, res) => {
   try {

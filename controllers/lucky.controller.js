@@ -14,7 +14,7 @@ const sendError = (res, error) => {
     REWARD_NOT_FOUND: [404, "Không tìm thấy phần thưởng tiền mặt"],
     TRANSFER_ALREADY_SUBMITTED: [409, "Bạn đã gửi thông tin nhận tiền"],
   };
-
+  //log ở đây nhé
   const result = messages[error.message];
 
   if (result) {

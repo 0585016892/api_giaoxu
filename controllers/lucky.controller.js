@@ -70,7 +70,27 @@ const sendError = (res, error) => {
     message: "Đã xảy ra lỗi. Vui lòng thử lại sau.",
   });
 };
+/**
+ * Chuẩn hóa ngày giờ đầu vào về MySQL DATETIME.
+ * Hỗ trợ:
+ * - 2026-11-30T17:39:00.000Z
+ * - 2026-11-30T17:39:00+07:00
+ * - 2026-11-30 17:39:00
+ */
+const toMySQLDateTime = (value) => {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
 
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    throw new Error("INVALID_DATETIME");
+  }
+
+  // Giữ đúng thời điểm tuyệt đối, chuyển về UTC.
+  return date.toISOString().slice(0, 19).replace("T", " ");
+};
 const getPagination = (query = {}) => {
   const page = Math.max(1, Number(query.page) || 1);
   const limit = Math.min(200, Math.max(1, Number(query.limit) || 20));
@@ -616,14 +636,34 @@ exports.updateCampaign = async (req, res) => {
       });
     }
 
+    let startAt;
+    let endAt;
+
+    try {
+      startAt = toMySQLDateTime(req.body.start_at);
+      endAt = toMySQLDateTime(req.body.end_at);
+    } catch (error) {
+      return res.status(400).json({
+        success: false,
+        message: "Ngày giờ bắt đầu hoặc kết thúc không hợp lệ",
+      });
+    }
+
+    if (startAt && endAt && new Date(startAt) > new Date(endAt)) {
+      return res.status(400).json({
+        success: false,
+        message: "Thời gian kết thúc phải sau thời gian bắt đầu",
+      });
+    }
+
     const fields = {
       name: req.body.name,
       slug: req.body.slug,
       description: req.body.description,
       min_account_months:
         req.body.min_account_months ?? req.body.min_account_age_months,
-      start_at: req.body.start_at,
-      end_at: req.body.end_at,
+      start_at: startAt,
+      end_at: endAt,
       show_popup: req.body.show_popup,
       show_banner: req.body.show_banner,
       max_participants: req.body.max_participants ?? req.body.max_claims,
@@ -651,6 +691,13 @@ exports.updateCampaign = async (req, res) => {
     values.push(id);
 
     if (req.user.role !== "admin") {
+      if (!req.user.church_id) {
+        return res.status(403).json({
+          success: false,
+          message: "Không xác định được giáo xứ quản lý",
+        });
+      }
+
       conditions.push("church_id = ?");
       values.push(req.user.church_id);
     }

@@ -1531,6 +1531,8 @@ exports.adminTransfers = async (req, res) => {
       values.push(status);
     }
 
+    // Admin hệ thống xem tất cả.
+    // Các tài khoản quản trị khác chỉ xem dữ liệu thuộc giáo xứ của mình.
     if (req.user.role !== "admin") {
       conditions.push("c.church_id = ?");
       values.push(req.user.church_id);
@@ -1560,9 +1562,12 @@ exports.adminTransfers = async (req, res) => {
           r.campaign_id,
           c.name AS campaign_name
         FROM lucky_transfer_requests t
-        INNER JOIN lucky_user_rewards r ON r.id = t.reward_id
-        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
-        LEFT JOIN admins a ON a.id = t.user_id
+        INNER JOIN lucky_user_rewards r
+          ON r.id = t.reward_id
+        INNER JOIN lucky_campaigns c
+          ON c.id = r.campaign_id
+        LEFT JOIN admins a
+          ON a.id = t.user_id
         ${where}
         ORDER BY t.created_at DESC
         LIMIT ? OFFSET ?
@@ -1574,34 +1579,45 @@ exports.adminTransfers = async (req, res) => {
       `
         SELECT COUNT(*) AS total
         FROM lucky_transfer_requests t
-        INNER JOIN lucky_user_rewards r ON r.id = t.reward_id
-        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
+        INNER JOIN lucky_user_rewards r
+          ON r.id = t.reward_id
+        INNER JOIN lucky_campaigns c
+          ON c.id = r.campaign_id
         ${where}
       `,
       values,
     );
 
+    const data = rows.map((item) => {
+      // Giải mã số tài khoản để quản trị viên thực hiện chuyển khoản.
+      const accountNumber = decrypt(item.bank_account_number_encrypted);
+
+      if (!accountNumber) {
+        throw new Error(
+          `Không thể giải mã số tài khoản của yêu cầu #${item.id}`,
+        );
+      }
+
+      const { bank_account_number_encrypted, ...safeItem } = item;
+
+      return {
+        ...safeItem,
+
+        // Số tiền
+        amount: Number(item.amount || 0),
+
+        // Thông tin ngân hàng đầy đủ cho quản trị viên chuyển khoản
+        bank_name: item.bank_name,
+        bank_account_number: accountNumber,
+        account_number: accountNumber,
+        bank_account_name: item.bank_account_name,
+        account_holder: item.bank_account_name,
+      };
+    });
+
     return res.json({
       success: true,
-      data: rows.map((item) => {
-        // Never send ciphertext to the browser. Only return a masked account number.
-        const plain = decrypt(item.bank_account_number_encrypted) || "";
-        const masked =
-          plain.length <= 4
-            ? "••••"
-            : `${"•".repeat(Math.max(0, plain.length - 4))}${plain.slice(-4)}`;
-
-        const { bank_account_number_encrypted, ...safeItem } = item;
-
-        return {
-          ...safeItem,
-          amount: Number(item.amount || 0),
-          account_number: masked,
-          account_number_masked: masked,
-          account_holder: item.bank_account_name,
-          bank_account_name: item.bank_account_name,
-        };
-      }),
+      data,
       pagination: {
         page,
         limit,
@@ -1610,10 +1626,10 @@ exports.adminTransfers = async (req, res) => {
       },
     });
   } catch (error) {
+    console.error("[LUCKY ADMIN TRANSFERS]", error);
     return sendError(res, error);
   }
 };
-
 // ==========================================
 // ADMIN: DUYỆT / TỪ CHỐI / XÁC NHẬN ĐÃ CHUYỂN
 // ==========================================

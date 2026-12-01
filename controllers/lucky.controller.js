@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const crypto = require("crypto");
 const LuckyService = require("../services/lucky.service");
 const { encrypt, decrypt } = require("../services/luckyCrypto.service");
 
@@ -23,6 +24,19 @@ const sendError = (res, error) => {
       409,
       "Cần duyệt yêu cầu trước khi xác nhận đã chuyển tiền",
     ],
+    REWARD_NOT_AVAILABLE_FOR_TRANSFER: [
+      409,
+      "Phần thưởng không đủ điều kiện nhận chuyển khoản",
+    ],
+    INVALID_TRANSFER_DATA: [400, "Thông tin ngân hàng không hợp lệ"],
+    CAMPAIGN_NOT_FOUND: [404, "Không tìm thấy chiến dịch"],
+    INVALID_CAMPAIGN_DATA: [400, "Thông tin chiến dịch không hợp lệ"],
+    INVALID_PRIZE_DATA: [400, "Thông tin phần quà không hợp lệ"],
+    TRANSFER_INVALID_TRANSITION: [
+      409,
+      "Không thể chuyển yêu cầu sang trạng thái này",
+    ],
+    INVALID_INVENTORY_DATA: [400, "Thông tin serial thẻ cào không hợp lệ"],
   };
 
   const result = messages[error.message];
@@ -77,12 +91,16 @@ const getAdminChurchId = (req) => {
 };
 
 const appendChurchCondition = (req, conditions, values, alias = "c") => {
-  const churchId = getAdminChurchId(req);
+  if (req.user?.role === "admin") return;
 
-  if (churchId !== null) {
-    conditions.push(`${alias}.church_id = ?`);
-    values.push(churchId);
+  const churchId = parsePositiveId(req.user?.church_id);
+  if (!churchId) {
+    conditions.push("1 = 0");
+    return;
   }
+
+  conditions.push(`${alias}.church_id = ?`);
+  values.push(churchId);
 };
 
 const parsePositiveId = (value) => {
@@ -497,10 +515,26 @@ exports.createCampaign = async (req, res) => {
       });
     }
 
+    const startDate = new Date(start_at);
+    const endDate = new Date(end_at);
+    const maxNumber =
+      maxParticipants === null || maxParticipants === ""
+        ? null
+        : Number(maxParticipants);
+    const budgetNumber =
+      budget_limit === null || budget_limit === ""
+        ? null
+        : Number(budget_limit);
+
     if (
       !Number.isFinite(minMonths) ||
       minMonths < 0 ||
-      new Date(end_at) <= new Date(start_at)
+      Number.isNaN(startDate.getTime()) ||
+      Number.isNaN(endDate.getTime()) ||
+      endDate <= startDate ||
+      (maxNumber !== null && (!Number.isInteger(maxNumber) || maxNumber < 1)) ||
+      (budgetNumber !== null &&
+        (!Number.isFinite(budgetNumber) || budgetNumber < 0))
     ) {
       return res.status(400).json({
         success: false,
@@ -551,8 +585,8 @@ exports.createCampaign = async (req, res) => {
         Number(is_active) ? 1 : 0,
         Number(show_popup) ? 1 : 0,
         Number(show_banner) ? 1 : 0,
-        maxParticipants ? Number(maxParticipants) : null,
-        budget_limit ? Number(budget_limit) : null,
+        maxNumber,
+        budgetNumber,
         req.user.id,
       ],
     );
@@ -971,81 +1005,182 @@ exports.createPrize = async (req, res) => {
 // ==========================================
 
 exports.updatePrize = async (req, res) => {
-  try {
-    const id = parsePositiveId(req.params.id);
+  const id = parsePositiveId(req.params.id);
+  if (!id) {
+    return res.status(400).json({
+      success: false,
+      code: "INVALID_PRIZE_ID",
+      message: "ID phần quà không hợp lệ",
+    });
+  }
 
-    if (!id) {
-      return res.status(400).json({
+  const connection = await db.getConnection();
+
+  try {
+    await connection.beginTransaction();
+
+    const [currentRows] = await connection.query(
+      `
+        SELECT p.*, c.church_id
+        FROM lucky_prizes p
+        INNER JOIN lucky_campaigns c ON c.id = p.campaign_id
+        WHERE p.id = ?
+        FOR UPDATE
+      `,
+      [id],
+    );
+
+    if (!currentRows.length) throw new Error("PRIZE_NOT_FOUND");
+
+    const current = currentRows[0];
+    if (
+      req.user.role !== "admin" &&
+      Number(current.church_id) !== Number(req.user.church_id)
+    ) {
+      await connection.rollback();
+      return res.status(403).json({
         success: false,
-        message: "ID phần quà không hợp lệ",
+        code: "FORBIDDEN",
+        message: "Bạn không có quyền chỉnh sửa phần quà này",
       });
     }
 
     const body = req.body || {};
-    const fields = {
-      campaign_id: body.campaign_id,
-      prize_type: body.prize_type ?? body.type,
-      name: body.name,
-      description: body.description,
-      image_url: body.image_url,
-      value_amount: body.value_amount ?? body.money_amount,
-      probability: body.probability,
-      bible_reference: body.bible_reference,
-      bible_content: body.bible_content,
-      quantity: body.quantity,
-      is_active: body.is_active,
-      sort_order: body.sort_order,
-    };
+    const nextCampaignId =
+      body.campaign_id !== undefined
+        ? parsePositiveId(body.campaign_id)
+        : Number(current.campaign_id);
 
-    const updates = [];
-    const values = [];
+    if (!nextCampaignId) throw new Error("INVALID_PRIZE_DATA");
 
-    Object.entries(fields).forEach(([column, value]) => {
-      if (value !== undefined) {
-        updates.push(`${column} = ?`);
-        values.push(value === "" ? null : value);
-      }
-    });
-
-    if (!updates.length) {
-      return res.status(400).json({
-        success: false,
-        message: "Không có dữ liệu cần cập nhật",
-      });
-    }
-
-    const conditions = ["p.id = ?"];
-    values.push(id);
-
-    if (req.user.role !== "admin") {
-      conditions.push("c.church_id = ?");
-      values.push(req.user.church_id);
-    }
-
-    const [result] = await db.query(
+    // If campaign_id changes, verify destination campaign ownership too.
+    const [targetCampaigns] = await connection.query(
       `
-        UPDATE lucky_prizes p
-        INNER JOIN lucky_campaigns c
-          ON c.id = p.campaign_id
-        SET ${updates.map((item) => `p.${item}`).join(", ")}
-        WHERE ${conditions.join(" AND ")}
+        SELECT id, church_id
+        FROM lucky_campaigns
+        WHERE id = ?
+        LIMIT 1
+        FOR UPDATE
       `,
-      values,
+      [nextCampaignId],
     );
 
-    if (!result.affectedRows) {
-      return res.status(404).json({
+    if (!targetCampaigns.length) throw new Error("CAMPAIGN_NOT_FOUND");
+
+    if (
+      req.user.role !== "admin" &&
+      Number(targetCampaigns[0].church_id) !== Number(req.user.church_id)
+    ) {
+      await connection.rollback();
+      return res.status(403).json({
         success: false,
-        message: "Không tìm thấy phần quà",
+        code: "FORBIDDEN",
+        message: "Bạn không có quyền chuyển phần quà sang chiến dịch này",
       });
     }
+
+    const nextType = body.prize_type ?? body.type ?? current.prize_type;
+    const nextName =
+      body.name !== undefined ? String(body.name).trim() : current.name;
+    const nextValue = Number(
+      body.value_amount ?? body.money_amount ?? current.value_amount ?? 0,
+    );
+    const nextProbability = Number(body.probability ?? current.probability);
+    const nextQuantity =
+      body.quantity === undefined
+        ? current.quantity
+        : body.quantity === "" || body.quantity === null
+          ? null
+          : Number(body.quantity);
+
+    if (
+      !PRIZE_TYPES.includes(nextType) ||
+      !nextName ||
+      !Number.isFinite(nextValue) ||
+      nextValue < 0 ||
+      !Number.isFinite(nextProbability) ||
+      nextProbability < 0 ||
+      (nextQuantity !== null &&
+        (!Number.isInteger(nextQuantity) || nextQuantity < 0))
+    ) {
+      throw new Error("INVALID_PRIZE_DATA");
+    }
+
+    if (nextType === "money" && nextValue <= 0) {
+      throw new Error("INVALID_PRIZE_DATA");
+    }
+
+    if (
+      nextQuantity !== null &&
+      nextQuantity < Number(current.awarded_count || 0)
+    ) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        code: "QUANTITY_BELOW_AWARDED",
+        message: "Số lượng không thể nhỏ hơn số phần quà đã trao",
+      });
+    }
+
+    const updates = {
+      campaign_id: nextCampaignId,
+      prize_type: nextType,
+      name: nextName,
+      value_amount: nextValue,
+      probability: nextProbability,
+      quantity: nextQuantity,
+    };
+
+    const optionalFields = [
+      "description",
+      "image_url",
+      "bible_reference",
+      "bible_content",
+      "is_active",
+      "sort_order",
+    ];
+
+    for (const field of optionalFields) {
+      if (body[field] !== undefined) {
+        updates[field] =
+          field === "is_active"
+            ? Number(body[field])
+              ? 1
+              : 0
+            : body[field] === ""
+              ? null
+              : body[field];
+      }
+    }
+
+    if (
+      nextType === "bible" &&
+      !String(updates.bible_content ?? current.bible_content ?? "").trim()
+    ) {
+      throw new Error("INVALID_PRIZE_DATA");
+    }
+
+    const setSql = Object.keys(updates)
+      .map((column) => `\`${column}\` = ?`)
+      .join(", ");
+
+    await connection.query(`UPDATE lucky_prizes SET ${setSql} WHERE id = ?`, [
+      ...Object.values(updates),
+      id,
+    ]);
+
+    await connection.commit();
 
     return res.json({
       success: true,
       message: "Cập nhật phần quà thành công",
+      data: { id },
     });
   } catch (error) {
+    await connection.rollback();
     return sendError(res, error);
+  } finally {
+    connection.release();
   }
 };
 
@@ -1112,7 +1247,11 @@ exports.importInventory = async (req, res) => {
 
       // Bảng inventory yêu cầu serial_number NOT NULL.
       const serialNumber =
-        item.serial_number || `AUTO-${prize_id}-${Date.now()}-${index}`;
+        item.serial_number || `AUTO-${prize_id}-${crypto.randomUUID()}`;
+
+      if (serialNumber.length > 255) {
+        throw new Error("INVALID_INVENTORY_DATA");
+      }
 
       await connection.query(
         `
@@ -1305,13 +1444,25 @@ exports.adminTransfers = async (req, res) => {
 
     return res.json({
       success: true,
-      data: rows.map((item) => ({
-        ...item,
-        amount: Number(item.amount || 0),
-        account_number: decrypt(item.bank_account_number_encrypted),
-        account_holder: item.bank_account_name,
-        bank_account_name: item.bank_account_name,
-      })),
+      data: rows.map((item) => {
+        // Never send ciphertext to the browser. Only return a masked account number.
+        const plain = decrypt(item.bank_account_number_encrypted) || "";
+        const masked =
+          plain.length <= 4
+            ? "••••"
+            : `${"•".repeat(Math.max(0, plain.length - 4))}${plain.slice(-4)}`;
+
+        const { bank_account_number_encrypted, ...safeItem } = item;
+
+        return {
+          ...safeItem,
+          amount: Number(item.amount || 0),
+          account_number: masked,
+          account_number_masked: masked,
+          account_holder: item.bank_account_name,
+          bank_account_name: item.bank_account_name,
+        };
+      }),
       pagination: {
         page,
         limit,
@@ -1335,6 +1486,7 @@ exports.reviewTransfer = async (req, res) => {
   if (!id) {
     return res.status(400).json({
       success: false,
+      code: "INVALID_TRANSFER_ID",
       message: "ID yêu cầu không hợp lệ",
     });
   }
@@ -1342,6 +1494,7 @@ exports.reviewTransfer = async (req, res) => {
   if (!["approved", "rejected", "paid"].includes(status)) {
     return res.status(400).json({
       success: false,
+      code: "INVALID_TRANSFER_STATUS",
       message: "Trạng thái duyệt không hợp lệ",
     });
   }
@@ -1353,21 +1506,18 @@ exports.reviewTransfer = async (req, res) => {
 
     const [rows] = await connection.query(
       `
-        SELECT
-          t.*,
-          c.church_id
+        SELECT t.*, r.id AS linked_reward_id, c.church_id
         FROM lucky_transfer_requests t
         INNER JOIN lucky_user_rewards r ON r.id = t.reward_id
         INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
         WHERE t.id = ?
+        LIMIT 1
         FOR UPDATE
       `,
       [id],
     );
 
-    if (!rows.length) {
-      throw new Error("TRANSFER_NOT_FOUND");
-    }
+    if (!rows.length) throw new Error("TRANSFER_NOT_FOUND");
 
     const transfer = rows[0];
 
@@ -1378,16 +1528,24 @@ exports.reviewTransfer = async (req, res) => {
       await connection.rollback();
       return res.status(403).json({
         success: false,
+        code: "FORBIDDEN",
         message: "Bạn không có quyền duyệt yêu cầu này",
       });
     }
 
-    if (transfer.status === "rejected" || transfer.status === "paid") {
-      throw new Error("TRANSFER_FINALIZED");
-    }
+    const allowedTransitions = {
+      pending: ["approved", "rejected"],
+      approved: ["paid"],
+      rejected: [],
+      paid: [],
+    };
 
-    if (status === "paid" && transfer.status !== "approved") {
-      throw new Error("TRANSFER_MUST_APPROVE_FIRST");
+    if (!(allowedTransitions[transfer.status] || []).includes(status)) {
+      throw new Error(
+        status === "paid" && transfer.status !== "approved"
+          ? "TRANSFER_MUST_APPROVE_FIRST"
+          : "TRANSFER_INVALID_TRANSITION",
+      );
     }
 
     await connection.query(
@@ -1398,14 +1556,26 @@ exports.reviewTransfer = async (req, res) => {
           admin_note = ?,
           reviewed_by = ?,
           reviewed_at = NOW(),
-          paid_at = CASE
-            WHEN ? = 'paid' THEN NOW()
-            ELSE paid_at
-          END
+          paid_at = CASE WHEN ? = 'paid' THEN NOW() ELSE NULL END
         WHERE id = ?
       `,
-      [status, admin_note || null, req.user.id, status, id],
+      [
+        status,
+        admin_note === undefined
+          ? transfer.admin_note
+          : String(admin_note).trim() || null,
+        req.user.id,
+        status,
+        id,
+      ],
     );
+
+    const rewardStatus =
+      status === "approved"
+        ? "approved"
+        : status === "rejected"
+          ? "rejected"
+          : "fulfilled";
 
     await connection.query(
       `
@@ -1413,21 +1583,20 @@ exports.reviewTransfer = async (req, res) => {
         SET status = ?
         WHERE id = ?
       `,
-      [
-        status === "approved"
-          ? "approved"
-          : status === "rejected"
-            ? "rejected"
-            : "fulfilled",
-        transfer.reward_id,
-      ],
+      [rewardStatus, transfer.reward_id],
     );
 
     await connection.commit();
 
     return res.json({
       success: true,
-      message: "Cập nhật yêu cầu chuyển khoản thành công",
+      message:
+        status === "paid"
+          ? "Đã xác nhận chuyển tiền thành công"
+          : status === "approved"
+            ? "Đã duyệt yêu cầu nhận tiền"
+            : "Đã từ chối yêu cầu nhận tiền",
+      data: { id, status, reward_status: rewardStatus },
     });
   } catch (error) {
     await connection.rollback();

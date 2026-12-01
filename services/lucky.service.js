@@ -65,7 +65,22 @@ async function getAccount(connection, userId) {
  * church_id IS NULL: chiến dịch toàn hệ thống.
  * church_id có giá trị: chiến dịch riêng giáo xứ.
  */
-async function getCampaign(connection, churchId, lock = false) {
+/**
+ * Lấy chiến dịch Lộc Xuân đang hoạt động trên toàn hệ thống.
+ *
+ * Lộc Xuân là chương trình chung:
+ * - Không phân biệt giáo xứ.
+ * - Không lọc church_id.
+ * - Chỉ lấy chiến dịch đang hoạt động và trong thời gian hiệu lực.
+ *
+ * Giữ tham số churchId để tương thích với những nơi đang gọi hàm cũ.
+ */
+async function getCampaign(connection, churchId = null, lock = false) {
+  // Tương thích cả cách gọi getCampaign(connection, true).
+  if (typeof churchId === "boolean") {
+    lock = churchId;
+  }
+
   const [rows] = await connection.query(
     `
       SELECT *
@@ -73,20 +88,10 @@ async function getCampaign(connection, churchId, lock = false) {
       WHERE is_active = 1
         AND start_at <= NOW()
         AND end_at >= NOW()
-        AND (
-          church_id IS NULL
-          OR church_id = ?
-        )
-      ORDER BY
-        CASE
-          WHEN church_id = ? THEN 0
-          ELSE 1
-        END,
-        id DESC
+      ORDER BY id DESC
       LIMIT 1
       ${lock ? "FOR UPDATE" : ""}
     `,
-    [churchId || 0, churchId || 0],
   );
 
   return rows[0] || null;
@@ -135,11 +140,15 @@ async function getRewardByUser(connection, campaignId, userId) {
 /**
  * Trạng thái nhận lộc của tài khoản.
  */
-async function getUserStatus(userId, churchId) {
+/**
+ * Kiểm tra trạng thái nhận Lộc Xuân của tài khoản.
+ * Áp dụng chung cho tất cả giáo xứ.
+ */
+async function getUserStatus(userId, churchId = null) {
   const connection = await db.getConnection();
 
   try {
-    const campaign = await getCampaign(connection, churchId);
+    const campaign = await getCampaign(connection);
 
     if (!campaign) {
       return {
@@ -183,7 +192,7 @@ async function getUserStatus(userId, churchId) {
         min_account_months: minAge,
         max_participants: campaign.max_participants,
       },
-      eligible: accountAgeMonths >= minAge,
+      eligible: accountAgeMonths >= minAge && !claimed,
       claimed,
       account_age_months: accountAgeMonths,
       remaining_months: Math.max(0, minAge - accountAgeMonths),
@@ -257,7 +266,7 @@ function chooseWeightedPrize(prizes) {
  * - Tạo phần thưởng.
  * - Cập nhật kho và số lượng đã trao.
  */
-async function claimReward(userId, churchId) {
+async function claimReward(userId, churchId = null) {
   const connection = await db.getConnection();
 
   try {
@@ -265,8 +274,7 @@ async function claimReward(userId, churchId) {
 
     // Khóa chiến dịch để tránh vượt giới hạn người tham gia
     // khi nhiều tài khoản nhận lộc cùng lúc.
-    const campaign = await getCampaign(connection, churchId, true);
-
+    const campaign = await getCampaign(connection, null, true);
     if (!campaign) {
       throw new Error("NO_ACTIVE_CAMPAIGN");
     }

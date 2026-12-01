@@ -138,35 +138,25 @@ const normalizeCampaignStatus = (isActive) => {
 
 exports.getPublicCampaign = async (req, res) => {
   try {
-    const churchId = req.user?.church_id || null;
-
-    const [campaigns] = await db.query(
-      `
-        SELECT
-          c.id,
-          c.church_id,
-          c.name,
-          c.slug,
-          c.description,
-          c.min_account_months,
-          c.start_at,
-          c.end_at,
-          c.max_participants,
-          c.is_active
-        FROM lucky_campaigns c
-        WHERE c.is_active = 1
-          AND NOW() BETWEEN c.start_at AND c.end_at
-          AND (
-            c.church_id IS NULL
-            OR c.church_id = ?
-          )
-        ORDER BY
-          CASE WHEN c.church_id = ? THEN 0 ELSE 1 END,
-          c.created_at DESC
-        LIMIT 1
-      `,
-      [churchId, churchId],
-    );
+    // Lộc Xuân là chương trình chung toàn hệ thống.
+    // Không lọc theo church_id.
+    const [campaigns] = await db.query(`
+      SELECT
+        c.id,
+        c.name,
+        c.slug,
+        c.description,
+        c.min_account_months,
+        c.start_at,
+        c.end_at,
+        c.max_participants,
+        c.is_active
+      FROM lucky_campaigns c
+      WHERE c.is_active = 1
+        AND NOW() BETWEEN c.start_at AND c.end_at
+      ORDER BY c.created_at DESC
+      LIMIT 1
+    `);
 
     if (!campaigns.length) {
       return res.json({

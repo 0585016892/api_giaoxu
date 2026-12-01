@@ -2,6 +2,9 @@ const db = require("../config/db");
 const LuckyService = require("../services/lucky.service");
 const { encrypt, decrypt } = require("../services/luckyCrypto.service");
 
+const PRIZE_TYPES = ["scratch", "money", "bible"];
+const TRANSFER_STATUSES = ["pending", "approved", "rejected", "paid"];
+
 const sendError = (res, error) => {
   const messages = {
     NO_ACTIVE_CAMPAIGN: [404, "Hiện chưa có chương trình Lộc Xuân"],
@@ -11,10 +14,17 @@ const sendError = (res, error) => {
     CAMPAIGN_LIMIT_REACHED: [409, "Chương trình đã hết lượt nhận"],
     NO_PRIZE_AVAILABLE: [409, "Hiện không còn phần quà khả dụng"],
     PRIZE_INVENTORY_EMPTY: [409, "Kho thẻ cào đã hết"],
-    REWARD_NOT_FOUND: [404, "Không tìm thấy phần thưởng tiền mặt"],
+    REWARD_NOT_FOUND: [404, "Không tìm thấy phần thưởng"],
     TRANSFER_ALREADY_SUBMITTED: [409, "Bạn đã gửi thông tin nhận tiền"],
+    PRIZE_NOT_FOUND: [404, "Không tìm thấy phần quà"],
+    TRANSFER_NOT_FOUND: [404, "Không tìm thấy yêu cầu chuyển khoản"],
+    TRANSFER_FINALIZED: [409, "Yêu cầu này đã kết thúc, không thể thay đổi"],
+    TRANSFER_MUST_APPROVE_FIRST: [
+      409,
+      "Cần duyệt yêu cầu trước khi xác nhận đã chuyển tiền",
+    ],
   };
-  //log ở đây nhé
+
   const result = messages[error.message];
 
   if (result) {
@@ -25,7 +35,20 @@ const sendError = (res, error) => {
     });
   }
 
-  console.error("[LUCKY ERROR]", error);
+  if (error.code === "ER_DUP_ENTRY") {
+    return res.status(409).json({
+      success: false,
+      code: "DUPLICATE_DATA",
+      message: "Dữ liệu đã tồn tại hoặc đã được xử lý trước đó",
+    });
+  }
+
+  console.error("[LUCKY ERROR]", {
+    message: error.message,
+    code: error.code,
+    sqlMessage: error.sqlMessage,
+    stack: error.stack,
+  });
 
   return res.status(500).json({
     success: false,
@@ -34,29 +57,98 @@ const sendError = (res, error) => {
   });
 };
 
+const getPagination = (query = {}) => {
+  const page = Math.max(1, Number(query.page) || 1);
+  const limit = Math.min(200, Math.max(1, Number(query.limit) || 20));
+
+  return {
+    page,
+    limit,
+    offset: (page - 1) * limit,
+  };
+};
+
+const getAdminChurchId = (req) => {
+  // Admin hệ thống được xem tất cả giáo xứ.
+  if (req.user?.role === "admin") return null;
+
+  // Admin giáo xứ chỉ được thao tác dữ liệu giáo xứ của mình.
+  return req.user?.church_id || null;
+};
+
+const appendChurchCondition = (req, conditions, values, alias = "c") => {
+  const churchId = getAdminChurchId(req);
+
+  if (churchId !== null) {
+    conditions.push(`${alias}.church_id = ?`);
+    values.push(churchId);
+  }
+};
+
+const parsePositiveId = (value) => {
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+};
+
+const normalizeCampaignStatus = (isActive) => {
+  return Number(isActive) === 1 ? "active" : "paused";
+};
+
+// ==========================================
+// USER: CHƯƠNG TRÌNH LỘC XUÂN ĐANG HOẠT ĐỘNG
+// ==========================================
+
 exports.getPublicCampaign = async (req, res) => {
   try {
-    const campaign = await LuckyService.getCampaign(db, req.user?.church_id);
+    const churchId = req.user?.church_id || null;
 
-    if (!campaign) {
+    const [campaigns] = await db.query(
+      `
+        SELECT
+          c.id,
+          c.church_id,
+          c.name,
+          c.slug,
+          c.description,
+          c.min_account_months,
+          c.start_at,
+          c.end_at,
+          c.max_participants,
+          c.is_active
+        FROM lucky_campaigns c
+        WHERE c.is_active = 1
+          AND NOW() BETWEEN c.start_at AND c.end_at
+          AND (
+            c.church_id IS NULL
+            OR c.church_id = ?
+          )
+        ORDER BY
+          CASE WHEN c.church_id = ? THEN 0 ELSE 1 END,
+          c.created_at DESC
+        LIMIT 1
+      `,
+      [churchId, churchId],
+    );
+
+    if (!campaigns.length) {
       return res.json({
         success: true,
         data: null,
       });
     }
 
+    const campaign = campaigns[0];
+
     const [prizes] = await db.query(
       `
         SELECT
           id,
           name,
-          type,
+          prize_type,
           description,
-          money_amount,
-          bible_content,
+          value_amount,
           bible_reference,
-          quantity,
-          claimed_quantity
+          bible_content
         FROM lucky_prizes
         WHERE campaign_id = ?
           AND is_active = 1
@@ -68,18 +160,18 @@ exports.getPublicCampaign = async (req, res) => {
     return res.json({
       success: true,
       data: {
-        id: campaign.id,
-        name: campaign.name,
-        description: campaign.description,
-        start_at: campaign.start_at,
-        end_at: campaign.end_at,
-        min_account_age_months: campaign.min_account_age_months,
+        ...campaign,
+        min_account_age_months: campaign.min_account_months,
         prizes: prizes.map((item) => ({
           id: item.id,
           name: item.name,
-          type: item.type,
+          type: item.prize_type,
+          prize_type: item.prize_type,
           description: item.description,
-          // Không tiết lộ kho thẻ hoặc số lượng thực tế
+          value_amount: Number(item.value_amount || 0),
+          bible_reference: item.bible_reference,
+          bible_content:
+            item.prize_type === "bible" ? item.bible_content : null,
         })),
       },
     });
@@ -87,6 +179,10 @@ exports.getPublicCampaign = async (req, res) => {
     return sendError(res, error);
   }
 };
+
+// ==========================================
+// USER: TRẠNG THÁI NHẬN LỘC
+// ==========================================
 
 exports.getMyStatus = async (req, res) => {
   try {
@@ -103,6 +199,10 @@ exports.getMyStatus = async (req, res) => {
     return sendError(res, error);
   }
 };
+
+// ==========================================
+// USER: MỞ LỘC
+// ==========================================
 
 exports.claimReward = async (req, res) => {
   try {
@@ -121,13 +221,17 @@ exports.claimReward = async (req, res) => {
   }
 };
 
+// ==========================================
+// USER: GỬI THÔNG TIN NHẬN TIỀN
+// ==========================================
+
 exports.submitTransfer = async (req, res) => {
   try {
     const { reward_id, bank_name, account_number, account_holder } =
       req.body || {};
 
     if (
-      !reward_id ||
+      !parsePositiveId(reward_id) ||
       !bank_name?.trim() ||
       !account_number?.trim() ||
       !account_holder?.trim()
@@ -140,8 +244,8 @@ exports.submitTransfer = async (req, res) => {
     }
 
     if (
-      String(account_number).length < 5 ||
-      String(account_number).length > 40
+      String(account_number).trim().length < 5 ||
+      String(account_number).trim().length > 40
     ) {
       return res.status(400).json({
         success: false,
@@ -149,11 +253,15 @@ exports.submitTransfer = async (req, res) => {
       });
     }
 
-    const data = await LuckyService.submitTransfer(req.user.id, reward_id, {
-      bank_name,
-      account_number,
-      account_holder,
-    });
+    const data = await LuckyService.submitTransfer(
+      req.user.id,
+      Number(reward_id),
+      {
+        bank_name: bank_name.trim(),
+        account_number: account_number.trim(),
+        account_holder: account_holder.trim(),
+      },
+    );
 
     return res.status(201).json({
       success: true,
@@ -165,6 +273,10 @@ exports.submitTransfer = async (req, res) => {
   }
 };
 
+// ==========================================
+// USER: LỊCH SỬ NHẬN LỘC
+// ==========================================
+
 exports.getMyHistory = async (req, res) => {
   try {
     const [rows] = await db.query(
@@ -173,20 +285,23 @@ exports.getMyHistory = async (req, res) => {
           r.id,
           r.campaign_id,
           c.name AS campaign_name,
+          r.prize_id,
           r.prize_name,
           r.prize_type,
-          r.money_amount,
-          r.bible_content,
+          r.prize_value,
           r.bible_reference,
-          r.claimed_at,
-          t.status AS transfer_status
+          r.bible_content,
+          r.status,
+          r.opened_at,
+          t.status AS transfer_status,
+          t.admin_note AS transfer_note
         FROM lucky_user_rewards r
         INNER JOIN lucky_campaigns c
           ON c.id = r.campaign_id
         LEFT JOIN lucky_transfer_requests t
           ON t.reward_id = r.id
         WHERE r.user_id = ?
-        ORDER BY r.claimed_at DESC
+        ORDER BY r.opened_at DESC
         LIMIT 50
       `,
       [req.user.id],
@@ -194,7 +309,12 @@ exports.getMyHistory = async (req, res) => {
 
     return res.json({
       success: true,
-      data: rows,
+      data: rows.map((item) => ({
+        ...item,
+        prize_value: Number(item.prize_value || 0),
+        money_amount: Number(item.prize_value || 0),
+        claimed_at: item.opened_at,
+      })),
     });
   } catch (error) {
     return sendError(res, error);
@@ -207,15 +327,137 @@ exports.getMyHistory = async (req, res) => {
 
 exports.adminCampaigns = async (req, res) => {
   try {
+    const { page, limit, offset } = getPagination(req.query);
+    const conditions = [];
+    const values = [];
+
+    appendChurchCondition(req, conditions, values);
+
+    if (req.query.keyword) {
+      conditions.push("(c.name LIKE ? OR c.slug LIKE ?)");
+      values.push(`%${req.query.keyword}%`, `%${req.query.keyword}%`);
+    }
+
+    if (req.query.is_active !== undefined && req.query.is_active !== "") {
+      conditions.push("c.is_active = ?");
+      values.push(Number(req.query.is_active) ? 1 : 0);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
     const [rows] = await db.query(
       `
-        SELECT *
-        FROM lucky_campaigns
-        ORDER BY created_at DESC
+        SELECT
+          c.id,
+          c.church_id,
+          c.name,
+          c.slug,
+          c.description,
+          c.min_account_months,
+          c.start_at,
+          c.end_at,
+          c.is_active,
+          c.show_popup,
+          c.show_banner,
+          c.max_participants,
+          c.budget_limit,
+          c.created_by,
+          c.created_at,
+          c.updated_at,
+          COALESCE(r.total_claims, 0) AS total_claims,
+          COALESCE(r.total_participants, 0) AS total_participants,
+          CASE
+            WHEN c.is_active = 0 THEN 'paused'
+            WHEN NOW() < c.start_at THEN 'upcoming'
+            WHEN NOW() > c.end_at THEN 'ended'
+            ELSE 'active'
+          END AS status
+        FROM lucky_campaigns c
+        LEFT JOIN (
+          SELECT
+            campaign_id,
+            COUNT(*) AS total_claims,
+            COUNT(DISTINCT user_id) AS total_participants
+          FROM lucky_user_rewards
+          GROUP BY campaign_id
+        ) r ON r.campaign_id = c.id
+        ${where}
+        ORDER BY c.created_at DESC
+        LIMIT ? OFFSET ?
       `,
+      [...values, limit, offset],
     );
 
-    return res.json({ success: true, data: rows });
+    const [countRows] = await db.query(
+      `
+        SELECT COUNT(*) AS total
+        FROM lucky_campaigns c
+        ${where}
+      `,
+      values,
+    );
+
+    return res.json({
+      success: true,
+      data: rows,
+      pagination: {
+        page,
+        limit,
+        total: Number(countRows[0]?.total || 0),
+        totalPages: Math.ceil(Number(countRows[0]?.total || 0) / limit),
+      },
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// ==========================================
+// ADMIN: CHI TIẾT CHIẾN DỊCH
+// ==========================================
+
+exports.getCampaignDetail = async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({
+        success: false,
+        message: "ID chiến dịch không hợp lệ",
+      });
+    }
+
+    const conditions = ["c.id = ?"];
+    const values = [id];
+
+    appendChurchCondition(req, conditions, values);
+
+    const [rows] = await db.query(
+      `
+        SELECT c.*
+        FROM lucky_campaigns c
+        WHERE ${conditions.join(" AND ")}
+        LIMIT 1
+      `,
+      values,
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Không tìm thấy chiến dịch",
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        ...rows[0],
+        min_account_age_months: rows[0].min_account_months,
+        max_claims: rows[0].max_participants,
+        status: normalizeCampaignStatus(rows[0].is_active),
+      },
+    });
   } catch (error) {
     return sendError(res, error);
   }
@@ -228,17 +470,27 @@ exports.adminCampaigns = async (req, res) => {
 exports.createCampaign = async (req, res) => {
   try {
     const {
-      church_id = null,
+      church_id,
       name,
       slug,
       description,
       start_at,
       end_at,
-      min_account_age_months = 3,
-      max_claims = null,
+      min_account_months,
+      min_account_age_months,
+      max_participants,
+      max_claims,
+      budget_limit,
+      show_popup = 1,
+      show_banner = 1,
+      is_active = 0,
     } = req.body || {};
 
-    if (!name || !slug || !start_at || !end_at) {
+    const minMonths = Number(min_account_months ?? min_account_age_months ?? 3);
+
+    const maxParticipants = max_participants ?? max_claims ?? null;
+
+    if (!name?.trim() || !slug?.trim() || !start_at || !end_at) {
       return res.status(400).json({
         success: false,
         message: "Vui lòng nhập tên, slug và thời gian chiến dịch",
@@ -246,13 +498,27 @@ exports.createCampaign = async (req, res) => {
     }
 
     if (
-      Number(min_account_age_months) < 0 ||
+      !Number.isFinite(minMonths) ||
+      minMonths < 0 ||
       new Date(end_at) <= new Date(start_at)
     ) {
       return res.status(400).json({
         success: false,
         message: "Thời gian hoặc điều kiện chiến dịch không hợp lệ",
       });
+    }
+
+    let campaignChurchId = church_id || null;
+
+    if (req.user.role !== "admin") {
+      campaignChurchId = req.user.church_id;
+
+      if (!campaignChurchId) {
+        return res.status(403).json({
+          success: false,
+          message: "Không xác định được giáo xứ quản lý",
+        });
+      }
     }
 
     const [result] = await db.query(
@@ -262,23 +528,31 @@ exports.createCampaign = async (req, res) => {
           name,
           slug,
           description,
+          min_account_months,
           start_at,
           end_at,
-          min_account_age_months,
-          max_claims,
+          is_active,
+          show_popup,
+          show_banner,
+          max_participants,
+          budget_limit,
           created_by
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       [
-        church_id,
+        campaignChurchId,
         name.trim(),
         slug.trim(),
         description || null,
+        minMonths,
         start_at,
         end_at,
-        min_account_age_months,
-        max_claims || null,
+        Number(is_active) ? 1 : 0,
+        Number(show_popup) ? 1 : 0,
+        Number(show_banner) ? 1 : 0,
+        maxParticipants ? Number(maxParticipants) : null,
+        budget_limit ? Number(budget_limit) : null,
         req.user.id,
       ],
     );
@@ -294,27 +568,66 @@ exports.createCampaign = async (req, res) => {
 };
 
 // ==========================================
-// ADMIN: CẬP NHẬT TRẠNG THÁI CHIẾN DỊCH
+// ADMIN: CẬP NHẬT CHIẾN DỊCH
 // ==========================================
 
-exports.updateCampaignStatus = async (req, res) => {
+exports.updateCampaign = async (req, res) => {
   try {
-    const { status } = req.body;
+    const id = parsePositiveId(req.params.id);
 
-    if (!["draft", "active", "paused", "ended"].includes(status)) {
+    if (!id) {
       return res.status(400).json({
         success: false,
-        message: "Trạng thái chiến dịch không hợp lệ",
+        message: "ID chiến dịch không hợp lệ",
       });
+    }
+
+    const fields = {
+      name: req.body.name,
+      slug: req.body.slug,
+      description: req.body.description,
+      min_account_months:
+        req.body.min_account_months ?? req.body.min_account_age_months,
+      start_at: req.body.start_at,
+      end_at: req.body.end_at,
+      show_popup: req.body.show_popup,
+      show_banner: req.body.show_banner,
+      max_participants: req.body.max_participants ?? req.body.max_claims,
+      budget_limit: req.body.budget_limit,
+    };
+
+    const updates = [];
+    const values = [];
+
+    Object.entries(fields).forEach(([column, value]) => {
+      if (value !== undefined) {
+        updates.push(`${column} = ?`);
+        values.push(value === "" ? null : value);
+      }
+    });
+
+    if (!updates.length) {
+      return res.status(400).json({
+        success: false,
+        message: "Không có dữ liệu cần cập nhật",
+      });
+    }
+
+    const conditions = ["id = ?"];
+    values.push(id);
+
+    if (req.user.role !== "admin") {
+      conditions.push("church_id = ?");
+      values.push(req.user.church_id);
     }
 
     const [result] = await db.query(
       `
         UPDATE lucky_campaigns
-        SET status = ?, updated_by = ?
-        WHERE id = ?
+        SET ${updates.join(", ")}
+        WHERE ${conditions.join(" AND ")}
       `,
-      [status, req.user.id, req.params.id],
+      values,
     );
 
     if (!result.affectedRows) {
@@ -334,7 +647,202 @@ exports.updateCampaignStatus = async (req, res) => {
 };
 
 // ==========================================
-// ADMIN: THÊM PHẦN QUÀ
+// ADMIN: CẬP NHẬT TRẠNG THÁI CHIẾN DỊCH
+// ==========================================
+
+exports.updateCampaignStatus = async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    const { status, is_active } = req.body || {};
+
+    let activeValue;
+
+    if (is_active !== undefined) {
+      activeValue = Number(is_active) ? 1 : 0;
+    } else if (["active", "draft", "paused", "ended"].includes(status)) {
+      activeValue = status === "active" ? 1 : 0;
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: "Trạng thái chiến dịch không hợp lệ",
+      });
+    }
+
+    if (!id) {
+      return res.status(400).json({
+        success: false,
+        message: "ID chiến dịch không hợp lệ",
+      });
+    }
+
+    const conditions = ["id = ?"];
+    const values = [activeValue, id];
+
+    if (req.user.role !== "admin") {
+      conditions.push("church_id = ?");
+      values.push(req.user.church_id);
+    }
+
+    const [result] = await db.query(
+      `
+        UPDATE lucky_campaigns
+        SET is_active = ?
+        WHERE ${conditions.join(" AND ")}
+      `,
+      values,
+    );
+
+    if (!result.affectedRows) {
+      return res.status(404).json({
+        success: false,
+        message: "Không tìm thấy chiến dịch",
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Cập nhật trạng thái chiến dịch thành công",
+      data: { is_active: activeValue },
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// ==========================================
+// ADMIN: DANH SÁCH PHẦN QUÀ
+// ==========================================
+
+exports.getPrizes = async (req, res) => {
+  try {
+    const { page, limit, offset } = getPagination(req.query);
+    const conditions = [];
+    const values = [];
+
+    if (req.query.campaign_id) {
+      conditions.push("p.campaign_id = ?");
+      values.push(req.query.campaign_id);
+    }
+
+    if (req.query.prize_type) {
+      conditions.push("p.prize_type = ?");
+      values.push(req.query.prize_type);
+    }
+
+    if (req.query.keyword) {
+      conditions.push("p.name LIKE ?");
+      values.push(`%${req.query.keyword}%`);
+    }
+
+    if (req.user.role !== "admin") {
+      conditions.push("c.church_id = ?");
+      values.push(req.user.church_id);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const [rows] = await db.query(
+      `
+        SELECT
+          p.*,
+          c.name AS campaign_name,
+          p.prize_type AS type,
+          p.value_amount AS money_amount,
+          p.awarded_count AS claimed_quantity
+        FROM lucky_prizes p
+        INNER JOIN lucky_campaigns c
+          ON c.id = p.campaign_id
+        ${where}
+        ORDER BY p.campaign_id DESC, p.sort_order ASC, p.id DESC
+        LIMIT ? OFFSET ?
+      `,
+      [...values, limit, offset],
+    );
+
+    const [countRows] = await db.query(
+      `
+        SELECT COUNT(*) AS total
+        FROM lucky_prizes p
+        INNER JOIN lucky_campaigns c
+          ON c.id = p.campaign_id
+        ${where}
+      `,
+      values,
+    );
+
+    return res.json({
+      success: true,
+      data: rows,
+      pagination: {
+        page,
+        limit,
+        total: Number(countRows[0]?.total || 0),
+        totalPages: Math.ceil(Number(countRows[0]?.total || 0) / limit),
+      },
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// ==========================================
+// ADMIN: CHI TIẾT PHẦN QUÀ
+// ==========================================
+
+exports.getPrizeDetail = async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({
+        success: false,
+        message: "ID phần quà không hợp lệ",
+      });
+    }
+
+    const conditions = ["p.id = ?"];
+    const values = [id];
+
+    if (req.user.role !== "admin") {
+      conditions.push("c.church_id = ?");
+      values.push(req.user.church_id);
+    }
+
+    const [rows] = await db.query(
+      `
+        SELECT
+          p.*,
+          p.prize_type AS type,
+          p.value_amount AS money_amount,
+          p.awarded_count AS claimed_quantity,
+          c.name AS campaign_name
+        FROM lucky_prizes p
+        INNER JOIN lucky_campaigns c
+          ON c.id = p.campaign_id
+        WHERE ${conditions.join(" AND ")}
+        LIMIT 1
+      `,
+      values,
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Không tìm thấy phần quà",
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: rows[0],
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// ==========================================
+// ADMIN: TẠO PHẦN QUÀ
 // ==========================================
 
 exports.createPrize = async (req, res) => {
@@ -342,20 +850,27 @@ exports.createPrize = async (req, res) => {
     const {
       campaign_id,
       name,
+      prize_type,
       type,
       description,
+      image_url,
+      value_amount,
+      money_amount,
       probability = 1,
-      money_amount = 0,
-      bible_content,
       bible_reference,
-      quantity = 0,
+      bible_content,
+      quantity = null,
       sort_order = 0,
+      is_active = 1,
     } = req.body || {};
 
+    const finalType = prize_type || type;
+    const finalValue = value_amount ?? money_amount ?? 0;
+
     if (
-      !campaign_id ||
-      !name ||
-      !["scratch", "money", "bible"].includes(type)
+      !parsePositiveId(campaign_id) ||
+      !name?.trim() ||
+      !PRIZE_TYPES.includes(finalType)
     ) {
       return res.status(400).json({
         success: false,
@@ -363,24 +878,47 @@ exports.createPrize = async (req, res) => {
       });
     }
 
-    if (Number(probability) <= 0 || Number(quantity) < 0) {
+    if (
+      Number(probability) <= 0 ||
+      (quantity !== null && Number(quantity) < 0)
+    ) {
       return res.status(400).json({
         success: false,
         message: "Trọng số hoặc số lượng không hợp lệ",
       });
     }
 
-    if (type === "money" && Number(money_amount) <= 0) {
+    if (finalType === "money" && Number(finalValue) <= 0) {
       return res.status(400).json({
         success: false,
         message: "Giá trị tiền thưởng phải lớn hơn 0",
       });
     }
 
-    if (type === "bible" && !bible_content) {
+    if (finalType === "bible" && !bible_content?.trim()) {
       return res.status(400).json({
         success: false,
         message: "Vui lòng nhập nội dung lời Chúa",
+      });
+    }
+
+    const [campaigns] = await db.query(
+      `
+        SELECT id
+        FROM lucky_campaigns
+        WHERE id = ?
+        ${req.user.role !== "admin" ? "AND church_id = ?" : ""}
+        LIMIT 1
+      `,
+      req.user.role !== "admin"
+        ? [campaign_id, req.user.church_id]
+        : [campaign_id],
+    );
+
+    if (!campaigns.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Không tìm thấy chiến dịch hoặc bạn không có quyền",
       });
     }
 
@@ -388,29 +926,33 @@ exports.createPrize = async (req, res) => {
       `
         INSERT INTO lucky_prizes (
           campaign_id,
+          prize_type,
           name,
-          type,
           description,
+          image_url,
+          value_amount,
           probability,
-          money_amount,
-          bible_content,
           bible_reference,
+          bible_content,
           quantity,
+          is_active,
           sort_order
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       [
         campaign_id,
+        finalType,
         name.trim(),
-        type,
         description || null,
-        probability,
-        money_amount,
-        bible_content || null,
+        image_url || null,
+        Number(finalValue),
+        Number(probability),
         bible_reference || null,
-        quantity,
-        sort_order,
+        bible_content || null,
+        quantity === null || quantity === "" ? null : Number(quantity),
+        Number(is_active) ? 1 : 0,
+        Number(sort_order) || 0,
       ],
     );
 
@@ -425,14 +967,97 @@ exports.createPrize = async (req, res) => {
 };
 
 // ==========================================
+// ADMIN: CẬP NHẬT PHẦN QUÀ
+// ==========================================
+
+exports.updatePrize = async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({
+        success: false,
+        message: "ID phần quà không hợp lệ",
+      });
+    }
+
+    const body = req.body || {};
+    const fields = {
+      campaign_id: body.campaign_id,
+      prize_type: body.prize_type ?? body.type,
+      name: body.name,
+      description: body.description,
+      image_url: body.image_url,
+      value_amount: body.value_amount ?? body.money_amount,
+      probability: body.probability,
+      bible_reference: body.bible_reference,
+      bible_content: body.bible_content,
+      quantity: body.quantity,
+      is_active: body.is_active,
+      sort_order: body.sort_order,
+    };
+
+    const updates = [];
+    const values = [];
+
+    Object.entries(fields).forEach(([column, value]) => {
+      if (value !== undefined) {
+        updates.push(`${column} = ?`);
+        values.push(value === "" ? null : value);
+      }
+    });
+
+    if (!updates.length) {
+      return res.status(400).json({
+        success: false,
+        message: "Không có dữ liệu cần cập nhật",
+      });
+    }
+
+    const conditions = ["p.id = ?"];
+    values.push(id);
+
+    if (req.user.role !== "admin") {
+      conditions.push("c.church_id = ?");
+      values.push(req.user.church_id);
+    }
+
+    const [result] = await db.query(
+      `
+        UPDATE lucky_prizes p
+        INNER JOIN lucky_campaigns c
+          ON c.id = p.campaign_id
+        SET ${updates.map((item) => `p.${item}`).join(", ")}
+        WHERE ${conditions.join(" AND ")}
+      `,
+      values,
+    );
+
+    if (!result.affectedRows) {
+      return res.status(404).json({
+        success: false,
+        message: "Không tìm thấy phần quà",
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Cập nhật phần quà thành công",
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// ==========================================
 // ADMIN: NHẬP KHO THẺ CÀO
 // ==========================================
 
 exports.importInventory = async (req, res) => {
-  const { prize_id, provider, denomination, cards } = req.body || {};
+  const { prize_id, cards } = req.body || {};
 
   if (
-    !prize_id ||
+    !parsePositiveId(prize_id) ||
     !Array.isArray(cards) ||
     cards.length === 0 ||
     cards.length > 500
@@ -443,9 +1068,14 @@ exports.importInventory = async (req, res) => {
     });
   }
 
-  const normalized = cards.filter(
-    (item) => item?.card_code && String(item.card_code).trim(),
-  );
+  const normalized = cards
+    .map((item) => ({
+      card_code: String(item?.card_code || "").trim(),
+      serial_number: String(
+        item?.serial_number || item?.card_serial || "",
+      ).trim(),
+    }))
+    .filter((item) => item.card_code);
 
   if (!normalized.length) {
     return res.status(400).json({
@@ -461,45 +1091,47 @@ exports.importInventory = async (req, res) => {
 
     const [prizes] = await connection.query(
       `
-        SELECT *
-        FROM lucky_prizes
-        WHERE id = ?
-          AND type = 'scratch'
+        SELECT p.id
+        FROM lucky_prizes p
+        INNER JOIN lucky_campaigns c
+          ON c.id = p.campaign_id
+        WHERE p.id = ?
+          AND p.prize_type = 'scratch'
+          ${req.user.role !== "admin" ? "AND c.church_id = ?" : ""}
         FOR UPDATE
       `,
-      [prize_id],
+      req.user.role !== "admin" ? [prize_id, req.user.church_id] : [prize_id],
     );
 
     if (!prizes.length) {
       throw new Error("PRIZE_NOT_FOUND");
     }
 
-    for (const item of normalized) {
+    for (let index = 0; index < normalized.length; index += 1) {
+      const item = normalized[index];
+
+      // Bảng inventory yêu cầu serial_number NOT NULL.
+      const serialNumber =
+        item.serial_number || `AUTO-${prize_id}-${Date.now()}-${index}`;
+
       await connection.query(
         `
           INSERT INTO lucky_prize_inventory (
             prize_id,
-            provider,
-            denomination,
+            serial_number,
             card_code_encrypted,
-            card_serial_encrypted
+            status
           )
-          VALUES (?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, 'available')
         `,
-        [
-          prize_id,
-          provider || null,
-          denomination || null,
-          encrypt(item.card_code),
-          item.card_serial ? encrypt(item.card_serial) : null,
-        ],
+        [prize_id, serialNumber, encrypt(item.card_code)],
       );
     }
 
     await connection.query(
       `
         UPDATE lucky_prizes
-        SET quantity = quantity + ?
+        SET quantity = COALESCE(quantity, 0) + ?
         WHERE id = ?
       `,
       [normalized.length, prize_id],
@@ -521,21 +1153,112 @@ exports.importInventory = async (req, res) => {
 };
 
 // ==========================================
+// ADMIN: DANH SÁCH KHO THẺ
+// Không trả mã thẻ đã mã hóa ra Frontend.
+// ==========================================
+
+exports.getInventory = async (req, res) => {
+  try {
+    const { page, limit, offset } = getPagination(req.query);
+    const conditions = [];
+    const values = [];
+
+    if (req.query.prize_id) {
+      conditions.push("i.prize_id = ?");
+      values.push(req.query.prize_id);
+    }
+
+    if (req.query.status) {
+      conditions.push("i.status = ?");
+      values.push(req.query.status);
+    }
+
+    if (req.user.role !== "admin") {
+      conditions.push("c.church_id = ?");
+      values.push(req.user.church_id);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const [rows] = await db.query(
+      `
+        SELECT
+          i.id,
+          i.prize_id,
+          p.name AS prize_name,
+          p.campaign_id,
+          c.name AS campaign_name,
+          i.serial_number,
+          i.status,
+          i.reserved_reward_id,
+          i.created_at,
+          i.used_at
+        FROM lucky_prize_inventory i
+        INNER JOIN lucky_prizes p ON p.id = i.prize_id
+        INNER JOIN lucky_campaigns c ON c.id = p.campaign_id
+        ${where}
+        ORDER BY i.created_at DESC
+        LIMIT ? OFFSET ?
+      `,
+      [...values, limit, offset],
+    );
+
+    const [countRows] = await db.query(
+      `
+        SELECT COUNT(*) AS total
+        FROM lucky_prize_inventory i
+        INNER JOIN lucky_prizes p ON p.id = i.prize_id
+        INNER JOIN lucky_campaigns c ON c.id = p.campaign_id
+        ${where}
+      `,
+      values,
+    );
+
+    return res.json({
+      success: true,
+      data: rows,
+      pagination: {
+        page,
+        limit,
+        total: Number(countRows[0]?.total || 0),
+        totalPages: Math.ceil(Number(countRows[0]?.total || 0) / limit),
+      },
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// ==========================================
 // ADMIN: DANH SÁCH YÊU CẦU CHUYỂN KHOẢN
 // ==========================================
 
 exports.adminTransfers = async (req, res) => {
   try {
+    const { page, limit, offset } = getPagination(req.query);
     const status = req.query.status || "pending";
 
-    const allowed = ["pending", "approved", "rejected", "paid"];
-
-    if (!allowed.includes(status)) {
+    if (status !== "all" && !TRANSFER_STATUSES.includes(status)) {
       return res.status(400).json({
         success: false,
         message: "Trạng thái không hợp lệ",
       });
     }
+
+    const conditions = [];
+    const values = [];
+
+    if (status !== "all") {
+      conditions.push("t.status = ?");
+      values.push(status);
+    }
+
+    if (req.user.role !== "admin") {
+      conditions.push("c.church_id = ?");
+      values.push(req.user.church_id);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
 
     const [rows] = await db.query(
       `
@@ -543,37 +1266,58 @@ exports.adminTransfers = async (req, res) => {
           t.id,
           t.reward_id,
           t.user_id,
+          a.full_name,
+          a.username,
           t.amount,
           t.bank_name,
-          t.account_number_encrypted,
-          t.account_holder_encrypted,
+          t.bank_account_number_encrypted,
+          t.bank_account_name,
           t.status,
           t.admin_note,
+          t.reviewed_by,
+          t.reviewed_at,
+          t.paid_at,
           t.created_at,
-          t.reviewed_at
+          r.prize_name,
+          r.campaign_id,
+          c.name AS campaign_name
         FROM lucky_transfer_requests t
-        WHERE t.status = ?
+        INNER JOIN lucky_user_rewards r ON r.id = t.reward_id
+        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
+        LEFT JOIN admins a ON a.id = t.user_id
+        ${where}
         ORDER BY t.created_at DESC
-        LIMIT 200
+        LIMIT ? OFFSET ?
       `,
-      [status],
+      [...values, limit, offset],
+    );
+
+    const [countRows] = await db.query(
+      `
+        SELECT COUNT(*) AS total
+        FROM lucky_transfer_requests t
+        INNER JOIN lucky_user_rewards r ON r.id = t.reward_id
+        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
+        ${where}
+      `,
+      values,
     );
 
     return res.json({
       success: true,
       data: rows.map((item) => ({
-        id: item.id,
-        reward_id: item.reward_id,
-        user_id: item.user_id,
-        amount: Number(item.amount),
-        bank_name: item.bank_name,
-        account_number: decrypt(item.account_number_encrypted),
-        account_holder: decrypt(item.account_holder_encrypted),
-        status: item.status,
-        admin_note: item.admin_note,
-        created_at: item.created_at,
-        reviewed_at: item.reviewed_at,
+        ...item,
+        amount: Number(item.amount || 0),
+        account_number: decrypt(item.bank_account_number_encrypted),
+        account_holder: item.bank_account_name,
+        bank_account_name: item.bank_account_name,
       })),
+      pagination: {
+        page,
+        limit,
+        total: Number(countRows[0]?.total || 0),
+        totalPages: Math.ceil(Number(countRows[0]?.total || 0) / limit),
+      },
     });
   } catch (error) {
     return sendError(res, error);
@@ -585,7 +1329,15 @@ exports.adminTransfers = async (req, res) => {
 // ==========================================
 
 exports.reviewTransfer = async (req, res) => {
+  const id = parsePositiveId(req.params.id);
   const { status, admin_note } = req.body || {};
+
+  if (!id) {
+    return res.status(400).json({
+      success: false,
+      message: "ID yêu cầu không hợp lệ",
+    });
+  }
 
   if (!["approved", "rejected", "paid"].includes(status)) {
     return res.status(400).json({
@@ -601,12 +1353,16 @@ exports.reviewTransfer = async (req, res) => {
 
     const [rows] = await connection.query(
       `
-        SELECT *
-        FROM lucky_transfer_requests
-        WHERE id = ?
+        SELECT
+          t.*,
+          c.church_id
+        FROM lucky_transfer_requests t
+        INNER JOIN lucky_user_rewards r ON r.id = t.reward_id
+        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
+        WHERE t.id = ?
         FOR UPDATE
       `,
-      [req.params.id],
+      [id],
     );
 
     if (!rows.length) {
@@ -614,6 +1370,17 @@ exports.reviewTransfer = async (req, res) => {
     }
 
     const transfer = rows[0];
+
+    if (
+      req.user.role !== "admin" &&
+      Number(transfer.church_id) !== Number(req.user.church_id)
+    ) {
+      await connection.rollback();
+      return res.status(403).json({
+        success: false,
+        message: "Bạn không có quyền duyệt yêu cầu này",
+      });
+    }
 
     if (transfer.status === "rejected" || transfer.status === "paid") {
       throw new Error("TRANSFER_FINALIZED");
@@ -637,7 +1404,23 @@ exports.reviewTransfer = async (req, res) => {
           END
         WHERE id = ?
       `,
-      [status, admin_note || null, req.user.id, status, req.params.id],
+      [status, admin_note || null, req.user.id, status, id],
+    );
+
+    await connection.query(
+      `
+        UPDATE lucky_user_rewards
+        SET status = ?
+        WHERE id = ?
+      `,
+      [
+        status === "approved"
+          ? "approved"
+          : status === "rejected"
+            ? "rejected"
+            : "fulfilled",
+        transfer.reward_id,
+      ],
     );
 
     await connection.commit();
@@ -655,50 +1438,234 @@ exports.reviewTransfer = async (req, res) => {
 };
 
 // ==========================================
+// ADMIN: LỊCH SỬ NHẬN LỘC
+// ==========================================
+
+exports.getHistory = async (req, res) => {
+  try {
+    const { page, limit, offset } = getPagination(req.query);
+    const conditions = [];
+    const values = [];
+
+    if (req.query.campaign_id) {
+      conditions.push("r.campaign_id = ?");
+      values.push(req.query.campaign_id);
+    }
+
+    if (req.query.prize_type) {
+      conditions.push("r.prize_type = ?");
+      values.push(req.query.prize_type);
+    }
+
+    if (req.query.keyword) {
+      conditions.push(
+        "(a.full_name LIKE ? OR a.username LIKE ? OR r.prize_name LIKE ?)",
+      );
+      values.push(
+        `%${req.query.keyword}%`,
+        `%${req.query.keyword}%`,
+        `%${req.query.keyword}%`,
+      );
+    }
+
+    if (req.user.role !== "admin") {
+      conditions.push("c.church_id = ?");
+      values.push(req.user.church_id);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const [rows] = await db.query(
+      `
+        SELECT
+          r.id,
+          r.campaign_id,
+          c.name AS campaign_name,
+          r.user_id,
+          a.full_name,
+          a.username,
+          r.prize_id,
+          r.prize_name,
+          r.prize_type,
+          r.prize_value,
+          r.status,
+          r.opened_at,
+          t.status AS transfer_status
+        FROM lucky_user_rewards r
+        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
+        LEFT JOIN admins a ON a.id = r.user_id
+        LEFT JOIN lucky_transfer_requests t ON t.reward_id = r.id
+        ${where}
+        ORDER BY r.opened_at DESC
+        LIMIT ? OFFSET ?
+      `,
+      [...values, limit, offset],
+    );
+
+    const [countRows] = await db.query(
+      `
+        SELECT COUNT(*) AS total
+        FROM lucky_user_rewards r
+        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
+        LEFT JOIN admins a ON a.id = r.user_id
+        ${where}
+      `,
+      values,
+    );
+
+    return res.json({
+      success: true,
+      data: rows.map((item) => ({
+        ...item,
+        prize_value: Number(item.prize_value || 0),
+      })),
+      pagination: {
+        page,
+        limit,
+        total: Number(countRows[0]?.total || 0),
+        totalPages: Math.ceil(Number(countRows[0]?.total || 0) / limit),
+      },
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+// ==========================================
 // ADMIN: THỐNG KÊ
 // ==========================================
 
 exports.adminStatistics = async (req, res) => {
   try {
+    const campaignConditions = [];
+    const campaignValues = [];
+
+    appendChurchCondition(req, campaignConditions, campaignValues, "c");
+
+    const campaignWhere = campaignConditions.length
+      ? `WHERE ${campaignConditions.join(" AND ")}`
+      : "";
+
     const [campaigns] = await db.query(
       `
         SELECT
-          id,
-          name,
-          status,
-          total_claims,
-          max_claims,
-          start_at,
-          end_at
-        FROM lucky_campaigns
-        ORDER BY created_at DESC
+          c.id,
+          c.name,
+          c.slug,
+          c.is_active,
+          c.max_participants,
+          c.start_at,
+          c.end_at,
+          c.created_at,
+          COALESCE(r.total_claims, 0) AS total_claims,
+          COALESCE(r.total_participants, 0) AS total_participants,
+          CASE
+            WHEN c.is_active = 0 THEN 'paused'
+            WHEN NOW() < c.start_at THEN 'upcoming'
+            WHEN NOW() > c.end_at THEN 'ended'
+            ELSE 'active'
+          END AS status
+        FROM lucky_campaigns c
+        LEFT JOIN (
+          SELECT
+            campaign_id,
+            COUNT(*) AS total_claims,
+            COUNT(DISTINCT user_id) AS total_participants
+          FROM lucky_user_rewards
+          GROUP BY campaign_id
+        ) r ON r.campaign_id = c.id
+        ${campaignWhere}
+        ORDER BY c.created_at DESC
       `,
+      campaignValues,
     );
+
+    const prizeConditions = [];
+    const prizeValues = [];
+
+    if (req.user.role !== "admin") {
+      prizeConditions.push("c.church_id = ?");
+      prizeValues.push(req.user.church_id);
+    }
+
+    const prizeWhere = prizeConditions.length
+      ? `WHERE ${prizeConditions.join(" AND ")}`
+      : "";
 
     const [prizes] = await db.query(
       `
         SELECT
           p.id,
           p.campaign_id,
+          c.name AS campaign_name,
           p.name,
-          p.type,
+          p.prize_type,
+          p.prize_type AS type,
           p.quantity,
-          p.claimed_quantity,
-          p.probability
+          p.awarded_count,
+          p.awarded_count AS claimed_quantity,
+          p.probability,
+          p.value_amount,
+          p.is_active
         FROM lucky_prizes p
+        INNER JOIN lucky_campaigns c ON c.id = p.campaign_id
+        ${prizeWhere}
         ORDER BY p.campaign_id DESC, p.sort_order ASC
       `,
+      prizeValues,
     );
+
+    const transferConditions = [];
+    const transferValues = [];
+
+    if (req.user.role !== "admin") {
+      transferConditions.push("c.church_id = ?");
+      transferValues.push(req.user.church_id);
+    }
+
+    const transferWhere = transferConditions.length
+      ? `WHERE ${transferConditions.join(" AND ")}`
+      : "";
 
     const [transfers] = await db.query(
       `
         SELECT
-          status,
+          t.status,
           COUNT(*) AS total,
-          SUM(amount) AS total_amount
-        FROM lucky_transfer_requests
-        GROUP BY status
+          COALESCE(SUM(t.amount), 0) AS total_amount
+        FROM lucky_transfer_requests t
+        INNER JOIN lucky_user_rewards r ON r.id = t.reward_id
+        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
+        ${transferWhere}
+        GROUP BY t.status
       `,
+      transferValues,
+    );
+
+    const [summaryRows] = await db.query(
+      `
+        SELECT
+          COUNT(*) AS total_rewards,
+          COUNT(DISTINCT r.user_id) AS total_users
+        FROM lucky_user_rewards r
+        INNER JOIN lucky_campaigns c ON c.id = r.campaign_id
+        ${campaignWhere}
+      `,
+      campaignValues,
+    );
+
+    const [inventoryRows] = await db.query(
+      `
+        SELECT
+          i.status,
+          COUNT(*) AS total
+        FROM lucky_prize_inventory i
+        INNER JOIN lucky_prizes p ON p.id = i.prize_id
+        INNER JOIN lucky_campaigns c ON c.id = p.campaign_id
+        ${prizeWhere}
+        GROUP BY i.status
+      `,
+      prizeValues,
     );
 
     return res.json({
@@ -707,6 +1674,11 @@ exports.adminStatistics = async (req, res) => {
         campaigns,
         prizes,
         transfers,
+        summary: {
+          total_rewards: Number(summaryRows[0]?.total_rewards || 0),
+          total_users: Number(summaryRows[0]?.total_users || 0),
+        },
+        inventory: inventoryRows,
       },
     });
   } catch (error) {

@@ -254,42 +254,90 @@ exports.claimReward = async (req, res) => {
 // ==========================================
 
 exports.submitTransfer = async (req, res) => {
+  const requestId = `TRANSFER-${Date.now()}`;
+
   try {
     const { reward_id, bank_name, account_number, account_holder } =
       req.body || {};
 
-    if (
-      !parsePositiveId(reward_id) ||
-      !bank_name?.trim() ||
-      !account_number?.trim() ||
-      !account_holder?.trim()
-    ) {
+    console.log(`\n========== [${requestId}] SUBMIT TRANSFER ==========`);
+
+    console.log("[TRANSFER] User ID:", req.user?.id);
+    console.log("[TRANSFER] Content-Type:", req.headers["content-type"]);
+    console.log("[TRANSFER] Body keys:", Object.keys(req.body || {}));
+
+    // Không log số tài khoản đầy đủ hoặc thông tin ngân hàng nhạy cảm.
+    console.log("[TRANSFER] Received:", {
+      reward_id,
+      bank_name: bank_name || null,
+      account_number: account_number
+        ? `******${String(account_number).slice(-4)}`
+        : null,
+      account_holder: account_holder ? "Đã nhập" : null,
+    });
+
+    const errors = [];
+
+    if (!parsePositiveId(reward_id)) {
+      errors.push("reward_id không hợp lệ");
+    }
+
+    if (typeof bank_name !== "string" || !bank_name.trim()) {
+      errors.push("Thiếu bank_name");
+    }
+
+    if (typeof account_number !== "string" || !account_number.trim()) {
+      errors.push("Thiếu account_number");
+    }
+
+    if (typeof account_holder !== "string" || !account_holder.trim()) {
+      errors.push("Thiếu account_holder");
+    }
+
+    if (errors.length) {
+      console.error(`[${requestId}] VALIDATION FAILED:`, errors);
+
       return res.status(400).json({
         success: false,
         code: "INVALID_TRANSFER_DATA",
         message: "Vui lòng nhập đầy đủ thông tin ngân hàng",
+        errors,
       });
     }
 
+    const normalizedAccountNumber = account_number.trim();
+
     if (
-      String(account_number).trim().length < 5 ||
-      String(account_number).trim().length > 40
+      normalizedAccountNumber.length < 5 ||
+      normalizedAccountNumber.length > 40
     ) {
+      console.error(`[${requestId}] INVALID ACCOUNT NUMBER LENGTH`);
+
       return res.status(400).json({
         success: false,
+        code: "INVALID_ACCOUNT_NUMBER",
         message: "Số tài khoản ngân hàng không hợp lệ",
       });
     }
+
+    console.log(`[${requestId}] Validation passed. Calling service...`);
 
     const data = await LuckyService.submitTransfer(
       req.user.id,
       Number(reward_id),
       {
         bank_name: bank_name.trim(),
-        account_number: account_number.trim(),
+        account_number: normalizedAccountNumber,
         account_holder: account_holder.trim(),
       },
     );
+
+    console.log(`[${requestId}] SUCCESS:`, {
+      transfer_id: data?.id || null,
+      status: data?.status || null,
+    });
+
+    console.log(`========== [${requestId}] END SUCCESS ==========\n`);
 
     return res.status(201).json({
       success: true,
@@ -297,6 +345,14 @@ exports.submitTransfer = async (req, res) => {
       data,
     });
   } catch (error) {
+    console.error(`\n========== [${requestId}] ERROR ==========`);
+
+    console.error("Message:", error.message);
+    console.error("Code:", error.code);
+    console.error("Stack:", error.stack);
+
+    console.error(`========== [${requestId}] END ERROR ==========\n`);
+
     return sendError(res, error);
   }
 };

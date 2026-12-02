@@ -7,31 +7,21 @@ const requireSystemAdmin = require("../middleware/requireSystemAdmin");
 const { globalApiLimiter } = require("../middleware/rateLimitMiddleware");
 
 // Danh sách
-router.get("/", requireSystemAdmin, globalApiLimiter, corsController.getAll);
+router.get("/", requireSystemAdmin, corsController.getAll);
 
 // Active domains
-router.get("/active", globalApiLimiter, corsController.getActive);
+router.get("/active", corsController.getActive);
 
 // Thêm
-router.post("/", globalApiLimiter, corsController.create);
+router.post("/", corsController.create);
 
 // Sửa
-router.put("/:id", globalApiLimiter, corsController.update);
+router.put("/:id", corsController.update);
 
 // Bật / tắt
-router.patch(
-  "/:id/toggle",
-
-  globalApiLimiter,
-  corsController.toggle,
-);
+router.patch("/:id/toggle", corsController.toggle);
 
 // Xóa
-router.delete(
-  "/:id",
-
-  globalApiLimiter,
-  corsController.remove,
-);
+router.delete("/:id", corsController.remove);
 
 module.exports = router;

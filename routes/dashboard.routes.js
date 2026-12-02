@@ -5,12 +5,7 @@ const { verifyToken } = require("../middleware/authMiddleware");
 const requireSystemAdmin = require("../middleware/requireSystemAdmin");
 const { globalApiLimiter } = require("../middleware/rateLimitMiddleware");
 
-router.get(
-  "/",
-  requireSystemAdmin,
-  globalApiLimiter,
-  dashboardController.getDashboard,
-);
+router.get("/", dashboardController.getDashboard);
 router.get(
   "/dashboard-cate",
   verifyToken,

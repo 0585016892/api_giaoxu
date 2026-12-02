@@ -10,23 +10,18 @@ const { globalApiLimiter } = require("../middleware/rateLimitMiddleware");
 router.get("/", requireSystemAdmin, globalApiLimiter, corsController.getAll);
 
 // Active domains
-router.get(
-  "/active",
-  requireSystemAdmin,
-  globalApiLimiter,
-  corsController.getActive,
-);
+router.get("/active", globalApiLimiter, corsController.getActive);
 
 // Thêm
-router.post("/", requireSystemAdmin, globalApiLimiter, corsController.create);
+router.post("/", globalApiLimiter, corsController.create);
 
 // Sửa
-router.put("/:id", requireSystemAdmin, globalApiLimiter, corsController.update);
+router.put("/:id", globalApiLimiter, corsController.update);
 
 // Bật / tắt
 router.patch(
   "/:id/toggle",
-  requireSystemAdmin,
+
   globalApiLimiter,
   corsController.toggle,
 );
@@ -34,7 +29,7 @@ router.patch(
 // Xóa
 router.delete(
   "/:id",
-  requireSystemAdmin,
+
   globalApiLimiter,
   corsController.remove,
 );
